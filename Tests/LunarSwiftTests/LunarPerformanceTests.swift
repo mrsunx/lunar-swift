@@ -115,6 +115,68 @@ struct LunarPerformanceTests {
         #expect(cache.count == 1)
     }
 
+    @Test("某一年计算期间，其他年份的读取不被阻塞")
+    func slowCreationDoesNotBlockOtherYears() {
+        let cache = LunarYearCache(capacity: 128)
+        let cached2026 = cache.value(for: 2026) { LunarYear(lunarYear: 2026) }
+        let creationStarted = DispatchSemaphore(value: 0)
+        let releaseCreation = DispatchSemaphore(value: 0)
+        let slowFinished = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global().async {
+            _ = cache.value(for: 1991) {
+                creationStarted.signal()
+                // 模拟一次很慢的整年计算：直到主测试放行前一直占用。
+                releaseCreation.wait()
+                return LunarYear(lunarYear: 1991)
+            }
+            slowFinished.signal()
+        }
+        #expect(creationStarted.wait(timeout: .now() + 5) == .success)
+
+        // 1991 仍在计算：已缓存年份和新年份都应立即可用，而不是等待 1991。
+        let otherDone = DispatchSemaphore(value: 0)
+        var hit: LunarYear?
+        var created: LunarYear?
+        DispatchQueue.global().async {
+            hit = cache.value(for: 2026) { LunarYear(lunarYear: 2026) }
+            created = cache.value(for: 2036) { LunarYear(lunarYear: 2036) }
+            otherDone.signal()
+        }
+        #expect(otherDone.wait(timeout: .now() + 5) == .success)
+        #expect(hit === cached2026)
+        #expect(created?.year == 2036)
+
+        releaseCreation.signal()
+        #expect(slowFinished.wait(timeout: .now() + 5) == .success)
+        #expect(cache.count == 3)
+    }
+
+    @Test("多年份并发请求结果与直接构造一致且每年只创建一次")
+    func concurrentMixedYears() {
+        let cache = LunarYearCache(capacity: 128)
+        let years = Array(1990 ..< 2010)
+        let probe = LockedCacheProbe()
+
+        DispatchQueue.concurrentPerform(iterations: 200) { index in
+            let year = years[index % years.count]
+            let value = cache.value(for: year) {
+                probe.didCreate()
+                return LunarYear(lunarYear: year)
+            }
+            probe.record(value)
+        }
+
+        #expect(probe.creationCount == years.count)
+        #expect(probe.identitiesCount == years.count)
+        #expect(cache.count == years.count)
+        for year in years {
+            let cached = cache.value(for: year) { LunarYear(lunarYear: year) }
+            #expect(cached.ganZhi == LunarYear(lunarYear: year).ganZhi)
+            #expect(cached.jieQiJulianDays == LunarYear(lunarYear: year).jieQiJulianDays)
+        }
+    }
+
     @Test("年度缓存填满及淘汰后保持容量上限")
     func cacheCapacityAndMemory() {
         for capacity in [1, 10, 100, 128] {

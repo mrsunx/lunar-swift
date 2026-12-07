@@ -295,9 +295,12 @@ public class LunarYear: NSObject {
 
 final class LunarYearCache {
     private let capacity: Int
-    private let lock = NSLock()
+    /// 保护 values、accessOrder、inFlightYears；整年计算不在锁内进行。
+    private let condition = NSCondition()
     private var values: [Int: LunarYear] = [:]
     private var accessOrder: [Int] = []
+    /// 正在计算的年份。同一年的并发请求等待这一次计算，不同年份互不阻塞。
+    private var inFlightYears: Set<Int> = []
 #if canImport(Darwin)
     private var memoryPressureSource: DispatchSourceMemoryPressure?
 #endif
@@ -319,34 +322,49 @@ final class LunarYearCache {
     }
 
     func value(for year: Int, create: () -> LunarYear) -> LunarYear {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if let value = values[year] {
-            accessOrder.removeAll { $0 == year }
-            accessOrder.append(year)
-            return value
+        condition.lock()
+        while true {
+            if let value = values[year] {
+                accessOrder.removeAll { $0 == year }
+                accessOrder.append(year)
+                condition.unlock()
+                return value
+            }
+            guard inFlightYears.contains(year) else {
+                break
+            }
+            // 同一年已有线程在计算，等待其完成后重新查缓存。
+            condition.wait()
         }
+        inFlightYears.insert(year)
+        condition.unlock()
 
+        // 整年节气、朔望计算较慢，放在锁外，避免阻塞其他年份的缓存读取。
         let value = create()
+
+        condition.lock()
+        defer { condition.unlock() }
+        inFlightYears.remove(year)
         values[year] = value
+        accessOrder.removeAll { $0 == year }
         accessOrder.append(year)
         if values.count > capacity {
             let evictedYear = accessOrder.removeFirst()
             values.removeValue(forKey: evictedYear)
         }
+        condition.broadcast()
         return value
     }
 
     var count: Int {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         return values.count
     }
 
     func removeAll() {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         values.removeAll(keepingCapacity: false)
         accessOrder.removeAll(keepingCapacity: false)
     }
